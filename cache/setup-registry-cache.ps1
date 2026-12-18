@@ -7,8 +7,8 @@
     Erstellt eine eigene WSL2-Distro (Default: k8s-cache), die vollstaendig unabhaengig
     vom WSLC-Cluster laeuft, und provisioniert darin:
 
-      - 4x registry:2 im Pull-Through-Modus (docker.io, registry.k8s.io, ghcr.io, nvcr.io)
-      - 1x registry:2 als beschreibbare Registry fuer eigene Builds
+      - 4x registry:3 im Pull-Through-Modus (docker.io, registry.k8s.io, ghcr.io, nvcr.io)
+      - 1x registry:3 als beschreibbare Registry fuer eigene Builds
       - apt-cacher-ng als Paket-Cache (inkl. HTTPS-Passthrough fuer das NVIDIA-Repo)
       - nginx als statischer Artefakt-Cache (nerdctl, cni-plugins, Flannel-/NVIDIA-Manifeste)
 
@@ -414,12 +414,12 @@ start_cache() {
         -e REGISTRY_LOG_LEVEL=info \
         __PROXY_AUTH__ \
         -v "/srv/registry/${volume}:/var/lib/registry" \
-        registry:2 >/dev/null
+        registry:3 >/dev/null
     echo "  ${name} -> ${upstream} auf :${port}"
 }
 
-echo "Ziehe registry:2 und nginx:alpine..."
-docker pull registry:2  >/dev/null
+echo "Ziehe registry:3 und nginx:alpine..."
+docker pull registry:3  >/dev/null
 docker pull nginx:alpine >/dev/null
 
 start_cache registry-dockerhub __PORT_DOCKERHUB__ https://registry-1.docker.io dockerhub
@@ -434,7 +434,7 @@ docker run -d --restart=always --name registry-local \
     -p "__PORT_LOCAL__:5000" \
     -e REGISTRY_STORAGE_DELETE_ENABLED=true \
     -v /srv/registry/local:/var/lib/registry \
-    registry:2 >/dev/null
+    registry:3 >/dev/null
 echo "  registry-local (read-write) auf :__PORT_LOCAL__"
 
 # Statischer Artefakt-Cache
