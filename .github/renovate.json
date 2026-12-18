@@ -6,7 +6,6 @@
   ],
   "labels": ["dependencies", "renovate"],
   "timezone": "Europe/Berlin",
-  "onboarding": false,
   "prHourlyLimit": 0,
   "prConcurrentLimit": 0,
   "automerge": true,
@@ -90,7 +89,7 @@
       "description": "Track registry Docker image in setup-registry-cache.ps1",
       "fileMatch": ["^cache/setup-registry-cache\\.ps1$"],
       "matchStrings": [
-        "'(?<depName>registry):(?<currentValue>[0-9.]+)'"
+        "(?<depName>registry):(?<currentValue>[0-9]+(?:\\.[0-9]+)*)"
       ],
       "datasourceTemplate": "docker"
     }
