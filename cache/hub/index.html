@@ -65,6 +65,14 @@
     .table-card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; overflow-x: auto; }
     .btn-link { display: inline-block; padding: 4px 10px; background: rgba(56,189,248,.1); color: var(--blue); text-decoration: none; border-radius: 6px; font-size: .78rem; font-weight: 600; border: 1px solid rgba(56,189,248,.2); }
     .btn-link:hover { background: rgba(56,189,248,.2); }
+    button.btn-link { cursor: pointer; font-family: inherit; }
+    button.btn-danger { color: var(--red); background: rgba(248,113,113,.1); border-color: rgba(248,113,113,.25); margin-left: .35rem; }
+    button.btn-danger:hover { background: rgba(248,113,113,.2); }
+    button:disabled { opacity: .6; cursor: wait !important; }
+    .action-status { min-height: 1.5rem; margin: .4rem 0; font-size: .85rem; color: var(--green); }
+    .action-status.error { color: var(--red); }
+    .action-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .4rem; }
+    .action-controls input { background: rgba(0,0,0,.3); border: 1px solid var(--card-border); color: var(--text); border-radius: 6px; padding: 6px 9px; font-size: .82rem; }
     a.name { color: var(--blue); text-decoration: none; font-weight: 600; } a.name:hover { text-decoration: underline; }
     .banner { background: rgba(248,113,113,.12); border: 1px solid rgba(248,113,113,.35); color: #fecaca; padding: .75rem 1rem; border-radius: 10px; margin-bottom: 1rem; display: none; }
     footer { margin: 2.5rem 0 1rem; text-align: center; font-size: .78rem; color: var(--text-muted); }
@@ -106,6 +114,13 @@
   <div class="grid" id="services"></div>
 
   <div class="section-title">📂 Artefakte &amp; Binaries</div>
+  <div class="action-controls">
+    <label for="action-token">Token:</label>
+    <input id="action-token" type="password" placeholder="Aktions-Token aus dem Installer" autocomplete="off">
+    <button id="save-action-token" class="btn-link" type="button">Im Tab verwenden</button>
+    <span id="token-state" class="muted" aria-live="polite"></span>
+  </div>
+  <div id="action-status" class="action-status" aria-live="polite"></div>
   <div class="table-card"><table id="artifacts"></table></div>
 
   <footer>Statistiken werden alle 30 s vom Dienst <span class="mono">hub-stats</span> erzeugt und hier alle 15 s aktualisiert.
@@ -117,6 +132,7 @@ const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let data = null;
 let lastOk = 0;
+const artifactOverrides = new Map();
 
 function bytes(n) {
   if (n === null || n === undefined) return '–';
@@ -242,19 +258,86 @@ function serviceCards(d) {
 }
 
 function renderArtifacts(d, filter) {
-  const label = { current: ['b-green', 'aktuell'], stale: ['b-amber', 'nicht mehr konfiguriert'], missing: ['b-red', 'fehlt (wird angefragt)'] };
+  const label = { current: ['b-green', 'aktuell'], stale: ['b-amber', 'nicht mehr konfiguriert'], missing: ['b-red', 'fehlt'] };
   const rows = d.artifacts.files.filter((x) => !filter || x.name.toLowerCase().includes(filter))
-    .map((x) => `<tr>
+    .map((x) => {
+      const action = x.status === 'missing'
+        ? `<button class="btn-link" data-artifact-action="download" data-artifact-name="${esc(x.name)}">Jetzt nachladen</button>`
+        : x.status === 'stale'
+          ? `<a class="btn-link" href="${esc(x.name)}" download>Download</a><button class="btn-link btn-danger" data-artifact-action="delete" data-artifact-name="${esc(x.name)}">Löschen</button>`
+          : `<a class="btn-link" href="${esc(x.name)}" download>Download</a>`;
+      return `<tr>
       <td>${x.size === null ? `<span class="mono">${esc(x.name)}</span>` : `<a class="name mono" href="${esc(x.name)}">${esc(x.name)}</a>`}</td>
       <td class="muted">${esc(x.description)}</td>
       <td><span class="badge ${label[x.status][0]}">${label[x.status][1]}</span></td>
       <td class="num">${bytes(x.size)}</td>
       <td class="num">${num(x.downloads)}${x.bytes_served ? ' <span class="muted">(' + bytes(x.bytes_served) + ')</span>' : ''}</td>
       <td class="num muted">${ago(x.last_download)}</td>
-      <td class="num">${x.size === null ? '' : `<a class="btn-link" href="${esc(x.name)}" download>Download</a>`}</td></tr>`).join('');
+      <td class="num">${action}</td></tr>`;
+    }).join('');
   $('#artifacts').innerHTML = `<thead><tr><th>Datei</th><th>Verwendung</th><th>Status</th><th class="num">Größe</th><th class="num">Downloads</th><th class="num">Zuletzt</th><th></th></tr></thead>
     <tbody>${rows || '<tr><td colspan="7" class="muted">Keine Treffer</td></tr>'}</tbody>`;
 }
+
+async function runArtifactAction(button) {
+  const action = button.dataset.artifactAction;
+  const name = button.dataset.artifactName;
+  if (action === 'delete' && !window.confirm(`Veraltetes Artefakt "${name}" aus dem Cache löschen?`)) return;
+
+  const token = sessionStorage.getItem('wslc-artifact-token');
+  const status = $('#action-status');
+  if (!token) {
+    status.textContent = 'Bitte zuerst den Aktions-Token aus dem Installer eingeben.';
+    status.classList.add('error');
+    return;
+  }
+  button.disabled = true;
+  const previousText = button.textContent;
+  button.textContent = action === 'delete' ? 'Lösche …' : 'Lade …';
+  try {
+    const response = await fetch('/api/artifacts/' + encodeURIComponent(action), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Artifact-Token': token },
+      body: JSON.stringify({ name }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
+    status.textContent = `${result.message}: ${name}`;
+    status.classList.remove('error');
+    const file = data.artifacts.files.find((item) => item.name === name);
+    if (action === 'delete') {
+      artifactOverrides.set(name, { action, size: file?.size || 0 });
+      data.artifacts.storage_bytes -= file?.size || 0;
+      data.artifacts.files = data.artifacts.files.filter((item) => item.name !== name);
+    } else if (file) {
+      artifactOverrides.set(name, { action, size: result.size, modified: new Date().toISOString() });
+      file.size = result.size;
+      file.modified = artifactOverrides.get(name).modified;
+      file.status = 'current';
+      data.artifacts.storage_bytes += result.size;
+    }
+    render();
+    setTimeout(() => { status.textContent = ''; }, 5000);
+  } catch (error) {
+    status.textContent = `Aktion fehlgeschlagen: ${error.message}`;
+    status.classList.add('error');
+    button.disabled = false;
+    button.textContent = previousText;
+  }
+}
+
+$('#save-action-token').addEventListener('click', () => {
+  const token = $('#action-token').value.trim();
+  const state = $('#token-state');
+  if (!token) {
+    sessionStorage.removeItem('wslc-artifact-token');
+    state.textContent = 'Token entfernt';
+    return;
+  }
+  sessionStorage.setItem('wslc-artifact-token', token);
+  $('#action-token').value = '';
+  state.textContent = 'Aktionen in diesem Tab freigeschaltet';
+});
 
 function render() {
   if (!data) return;
@@ -270,11 +353,31 @@ function render() {
   renderArtifacts(data, filter);
 }
 
+function applyArtifactOverrides() {
+  for (const [name, override] of artifactOverrides) {
+    const file = data.artifacts.files.find((item) => item.name === name);
+    if (!file) {
+      artifactOverrides.delete(name);
+    } else if (override.action === 'delete') {
+      data.artifacts.storage_bytes -= file.size || 0;
+      data.artifacts.files = data.artifacts.files.filter((item) => item.name !== name);
+    } else if (file.size !== null) {
+      artifactOverrides.delete(name);
+    } else {
+      file.size = override.size;
+      file.modified = override.modified;
+      file.status = 'current';
+      data.artifacts.storage_bytes += override.size;
+    }
+  }
+}
+
 async function load() {
   try {
     const res = await fetch('stats.json?t=' + Date.now(), { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     data = await res.json();
+    applyArtifactOverrides();
     lastOk = Date.now();
     $('#banner').style.display = 'none';
     render();
@@ -292,6 +395,8 @@ function tick() {
 }
 
 document.addEventListener('click', (ev) => {
+  const action = ev.target.closest('[data-artifact-action]');
+  if (action) { runArtifactAction(action); return; }
   const b = ev.target.closest('.copy');
   if (!b) return;
   const done = () => { b.textContent = 'kopiert ✓'; setTimeout(() => { b.textContent = 'kopieren'; }, 1200); };

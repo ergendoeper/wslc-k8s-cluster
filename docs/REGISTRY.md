@@ -44,7 +44,7 @@ Dadurch werden Container-Images, APT-Pakete und Binär-Artefakte (`nerdctl`, `cn
 | `cache\sync-registry-portproxy.ps1` | Startet die Distro bei Bedarf und stellt sicher, dass die Windows `netsh portproxy`-Regeln exakt auf die aktuelle IP von `k8s-cache` zeigen. Wird auch im E2E-Workflow (`run-e2e.bat`) automatisch ausgeführt. |
 | `guest\registry-mirrors.sh` | Gast-seitiges Shell-Modul für die wslc-VM. Konfiguriert `/etc/containerd/certs.d/`, `/etc/hosts` und `/etc/apt/apt.conf.d/01proxy` in Node-Containern. |
 | `cache\hub\index.html` | Dashboard-UI (statisch, lädt alle 15 s `stats.json`). Wird nach `/srv/artifacts/index.html` kopiert. |
-| `cache\hub\hub-stats.py` | Statistik-Dienst (systemd `hub-stats` in der Distro, alle 30 s). Liest Registry-Dateisystem, Docker-Logs, apt-cacher- und nginx-Logs und schreibt `/srv/artifacts/stats.json`. Konfiguration: `/etc/hub-stats.json` (vom Installer erzeugt). |
+| `cache\hub\hub-stats.py` | Statistik-Dienst (systemd `hub-stats` in der Distro, alle 30 s). Liest Registry-Dateisystem, Docker-Logs, apt-cacher- und nginx-Logs und schreibt `/srv/artifacts/stats.json`. Stellt außerdem eine interne API für die Artefakt-Aktionen im Dashboard bereit. Konfiguration: `/etc/hub-stats.json` (vom Installer erzeugt). |
 | `cluster-config.registry.ps1` | Wird vom Installer automatisch generiert (git-ignoriert). Enthält die ermittelten IPs und Port-Zuweisungen. |
 
 ---
@@ -162,7 +162,7 @@ wsl -d k8s-cache -- docker logs -f registry-k8s
 wsl -d k8s-cache -- du -sh /srv/registry/*
 ```
 
-**Was das Dashboard zeigt:** Pro Registry die gecachten Images/Tags mit Größe, Plattformen, Cache-Zeitpunkt, Pull-Anzahl und letztem Pull (filter- und sortierbar); APT-Ersparnis (aus dem Internet geladen vs. an Clients ausgeliefert); Artefakte mit Status (vorhanden / veraltet / fehlt, aber angefragt) und Downloads; Speicherbelegung. Pull-Zähler beginnen mit der Installation des Dienstes („Statistik seit …“); HEAD+GET desselben Tags innerhalb von 60 s zählen als ein Pull. Bereits gecachte, aber nie gezogene Images werden als „0 Pulls“ markiert.
+**Was das Dashboard zeigt:** Pro Registry die gecachten Images/Tags mit Größe, Plattformen, Cache-Zeitpunkt, Pull-Anzahl und letztem Pull (filter- und sortierbar); APT-Ersparnis (aus dem Internet geladen vs. an Clients ausgeliefert); Artefakte mit Status (vorhanden / veraltet / fehlt) und Downloads; Speicherbelegung. Veraltete Artefakte lassen sich dort gezielt löschen; aktuell konfigurierte, fehlende Artefakte können über ihre festgelegte Upstream-Quelle nachgeladen werden. Dafür den beim Installer angezeigten Aktions-Token im Dashboard eingeben; er bleibt im aktuellen Browser-Tab. Die API erlaubt nur diese beiden Aktionen auf bekannten Artefakt-Dateinamen und ist über NGINX gleich-originig zum Dashboard eingebunden. Pull-Zähler beginnen mit der Installation des Dienstes („Statistik seit …“); HEAD+GET desselben Tags innerhalb von 60 s zählen als ein Pull. Bereits gecachte, aber nie gezogene Images werden als „0 Pulls“ markiert.
 
 ### 4. Garbage Collection / Bereinigung
 

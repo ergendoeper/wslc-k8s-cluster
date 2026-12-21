@@ -86,6 +86,9 @@ if (Test-Path $clusterConfigFile) {
     if (-not $PSBoundParameters.ContainsKey('NerdctlVersion') -and $NERDCTL_VERSION) { $NerdctlVersion = $NERDCTL_VERSION }
     if (-not $PSBoundParameters.ContainsKey('CniPluginsVersion') -and $CNI_PLUGINS_VERSION) { $CniPluginsVersion = $CNI_PLUGINS_VERSION }
     if (-not $PSBoundParameters.ContainsKey('FlannelVersion') -and $FLANNEL_VERSION) { $FlannelVersion = $FLANNEL_VERSION }
+    if (-not $PSBoundParameters.ContainsKey('NvidiaDevicePluginVersion') -and $NVIDIA_DEVICE_PLUGIN_VERSION) {
+        $NvidiaDevicePluginVersion = $NVIDIA_DEVICE_PLUGIN_VERSION
+    }
 }
 
 function Write-Step { param([string] $Message) Write-Host "`n=== $Message ===" -ForegroundColor Cyan }
@@ -437,11 +440,33 @@ docker run -d --restart=always --name registry-local \
     registry:3 >/dev/null
 echo "  registry-local (read-write) auf :__PORT_LOCAL__"
 
-# Statischer Artefakt-Cache
+# Artefakt-Cache mit gleich-originiger API fuer sichere GUI-Aktionen
+cat > /etc/wslc-artifact-cache.conf <<'NGINX'
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location /api/ {
+        proxy_pass http://host.docker.internal:18081/;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Artifact-Token $http_x_artifact_token;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+NGINX
 docker rm -f artifact-cache >/dev/null 2>&1 || true
 docker run -d --restart=always --name artifact-cache \
     -p "__PORT_ARTIFACTS__:80" \
+    --add-host host.docker.internal:host-gateway \
     -v /srv/artifacts:/usr/share/nginx/html:ro \
+    -v /etc/wslc-artifact-cache.conf:/etc/nginx/conf.d/default.conf:ro \
     nginx:alpine >/dev/null
 echo "  artifact-cache auf :__PORT_ARTIFACTS__"
 
@@ -548,6 +573,11 @@ foreach ($f in 'hub-stats.py', 'index.html') {
     if (-not (Test-Path (Join-Path $hubDir $f))) { throw "Datei fehlt: $(Join-Path $hubDir $f)" }
 }
 
+$artifactApiHost = Invoke-InDistroCapture -Command "docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'"
+$artifactApiToken = Invoke-InDistroCapture -Command "if [ ! -s /etc/wslc-artifact-api.token ]; then python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/wslc-artifact-api.token; fi; chmod 600 /etc/wslc-artifact-api.token; cat /etc/wslc-artifact-api.token"
+if ([string]::IsNullOrWhiteSpace($artifactApiToken)) {
+    throw 'Aktions-Token fuer das Dashboard konnte nicht eingerichtet werden.'
+}
 $hubConfig = [ordered]@{
     title     = 'WSLC Cluster Cache & Registry Hub'
     ttl_hours = 336
@@ -580,13 +610,24 @@ $hubConfig = [ordered]@{
     apt       = [ordered]@{ port = $PortApt }
     artifacts = [ordered]@{
         port      = $PortArtifacts
+        api_host  = $artifactApiHost
+        api_port  = 18081
         container = 'artifact-cache'
         expected  = @(
             "nerdctl-$NerdctlVersion-linux-amd64.tar.gz",
             "cni-plugins-linux-amd64-$CniPluginsVersion.tgz",
             "kube-flannel-$FlannelVersion.yml",
             "nvidia-device-plugin-$NvidiaDevicePluginVersion.yml")
+        sources = [ordered]@{
+            "nerdctl-$NerdctlVersion-linux-amd64.tar.gz" = "https://github.com/containerd/nerdctl/releases/download/v$NerdctlVersion/nerdctl-$NerdctlVersion-linux-amd64.tar.gz"
+            "cni-plugins-linux-amd64-$CniPluginsVersion.tgz" = "https://github.com/containernetworking/plugins/releases/download/$CniPluginsVersion/cni-plugins-linux-amd64-$CniPluginsVersion.tgz"
+            "kube-flannel-$FlannelVersion.yml" = "https://github.com/flannel-io/flannel/releases/download/$FlannelVersion/kube-flannel.yml"
+            "nvidia-device-plugin-$NvidiaDevicePluginVersion.yml" = "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/$NvidiaDevicePluginVersion/deployments/static/nvidia-device-plugin.yml"
+        }
     }
+}
+if ($hubConfig.artifacts.api_host -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+    throw "Docker-Bridge-Gateway fuer die Artefakt-API konnte nicht ermittelt werden: $($hubConfig.artifacts.api_host)"
 }
 
 Send-BytesToDistro -Bytes (Get-Content -LiteralPath (Join-Path $hubDir 'hub-stats.py') -Raw -Encoding UTF8 | ForEach-Object { [Text.Encoding]::UTF8.GetBytes($_.Replace("`r`n", "`n")) }) -RemotePath '/usr/local/bin/hub-stats.py' -Executable
@@ -622,6 +663,7 @@ echo "hub-stats aktiv, stats.json erzeugt"
 '@
 Invoke-InDistro -Script $hubServiceScript
 Write-Ok "Dashboard mit Live-Statistik unter http://localhost:$PortArtifacts/"
+Write-Host "  Aktions-Token fuer das Dashboard: $artifactApiToken" -ForegroundColor Yellow
 
 # ----------------------------------------------------------------------------
 # 7. Ports nach aussen veroeffentlichen
