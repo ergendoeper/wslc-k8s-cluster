@@ -46,3 +46,5 @@ jobs:
       - uses: actions/checkout@v7
       - name: Compile hub-stats.py
         run: python3 -m py_compile cache/hub/hub-stats.py
+      - name: Test artifact actions
+        run: python3 -m unittest discover -s cache/hub -p 'test_*.py'

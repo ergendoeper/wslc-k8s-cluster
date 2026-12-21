@@ -12,17 +12,26 @@ Quellen (nur lesend, es werden keine Pulls ausgeloest):
 Zaehler werden in STATE persistiert und ueberleben Neustarts des Dienstes.
 """
 import json
+import hmac
+import ipaddress
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONFIG = os.environ.get("HUB_CONFIG", "/etc/hub-stats.json")
 STATE = os.environ.get("HUB_STATE", "/var/lib/hub-stats/state.json")
 OUT = os.environ.get("HUB_OUT", "/srv/artifacts/stats.json")
+API_TOKEN = os.environ.get("HUB_API_TOKEN_FILE", "/etc/wslc-artifact-api.token")
 REGISTRY_ROOT = "/srv/registry"
 ARTIFACT_DIR = "/srv/artifacts"
 APT_LOG = "/var/log/apt-cacher-ng/apt-cacher.log"
@@ -42,6 +51,19 @@ ARTIFACT_INFO = [
 RE_KV = re.compile(r'(\S+?)=(?:"([^"]*)"|(\S+))')
 RE_V2 = re.compile(r"^/v2/(.+)/(manifests|blobs)/([^?]+)")
 RE_NGINX = re.compile(r'^(\S+) \S+ \S+ \[[^\]]+\] "(\w+) (\S+) [^"]*" (\d{3}) (\d+)')
+MANAGED_ARTIFACT = re.compile(
+    r"^(?:nerdctl-.+-linux-amd64\.tar\.gz|"
+    r"cni-plugins-linux-amd64-.+\.tgz|"
+    r"kube-flannel-.+\.yml|"
+    r"nvidia-device-plugin-.+\.yml)$"
+)
+ALLOWED_DOWNLOAD_HOSTS = {
+    "github.com",
+    "raw.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+}
+MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 _size_cache = {}
 _blob_cache = {}
@@ -354,7 +376,7 @@ def collect_artifacts(cfg, state, containers):
     if os.path.isdir(ARTIFACT_DIR):
         for name in sorted(os.listdir(ARTIFACT_DIR)):
             path = os.path.join(ARTIFACT_DIR, name)
-            if name in HIDDEN_ARTIFACTS or not os.path.isfile(path):
+            if name in HIDDEN_ARTIFACTS or name.startswith(".artifact-") or not os.path.isfile(path):
                 continue
             present.add(name)
             u = use["files"].get(name, {})
@@ -370,6 +392,141 @@ def collect_artifacts(cfg, state, containers):
     return {"name": "HTTP Artefakt-Server", "port": acfg.get("port"), "online": c.get("State") == "running",
             "storage_bytes": sum(f["size"] or 0 for f in files), "files": files,
             "requests": use["requests"], "bytes_served": use["bytes"], "last_access": use["last_access"]}
+
+
+class ArtifactTooLarge(Exception):
+    pass
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, new_url):
+        if urllib.parse.urlsplit(new_url).hostname not in ALLOWED_DOWNLOAD_HOSTS:
+            raise urllib.error.HTTPError(new_url, code, "Untrusted download redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, new_url)
+
+
+def artifact_action(action, name, cfg):
+    if not isinstance(name, str) or not MANAGED_ARTIFACT.fullmatch(name):
+        raise ValueError("Unbekannter Artefaktname")
+
+    artifact_dir = os.path.realpath(ARTIFACT_DIR)
+    path = os.path.join(artifact_dir, name)
+    if os.path.dirname(os.path.realpath(path)) != artifact_dir or os.path.islink(path):
+        raise ValueError("Ungültiger Artefaktpfad")
+
+    acfg = cfg.get("artifacts", {})
+    expected = set(acfg.get("expected", []))
+    if action == "delete":
+        if name in expected:
+            raise ValueError("Aktuell konfigurierte Artefakte können nicht gelöscht werden")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(name)
+        os.unlink(path)
+        return {"name": name, "message": "Artefakt gelöscht"}
+
+    if action != "download":
+        raise ValueError("Unbekannte Aktion")
+    if name not in expected:
+        raise ValueError("Nur aktuell konfigurierte Artefakte können geladen werden")
+    if os.path.lexists(path):
+        raise FileExistsError(name)
+
+    url = acfg.get("sources", {}).get(name)
+    parsed_url = urllib.parse.urlsplit(url or "")
+    if parsed_url.scheme != "https" or parsed_url.hostname not in ALLOWED_DOWNLOAD_HOSTS:
+        raise ValueError("Für dieses Artefakt ist keine sichere Download-Quelle konfiguriert")
+
+    request = urllib.request.Request(url, headers={"User-Agent": "WSLC-Cache-Hub/1.0"})
+    temp_path = None
+    try:
+        with urllib.request.build_opener(SafeRedirectHandler()).open(request, timeout=30) as response:
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > MAX_ARTIFACT_BYTES:
+                raise ArtifactTooLarge("Download überschreitet das Größenlimit")
+            with tempfile.NamedTemporaryFile(prefix=".artifact-", dir=artifact_dir, delete=False) as temp:
+                temp_path = temp.name
+                size = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_ARTIFACT_BYTES:
+                        raise ArtifactTooLarge("Download überschreitet das Größenlimit")
+                    temp.write(chunk)
+                temp.flush()
+                os.fsync(temp.fileno())
+        if size == 0:
+            raise ValueError("Die Download-Quelle lieferte eine leere Datei")
+        os.chmod(temp_path, 0o644)
+        os.link(temp_path, path)
+        os.unlink(temp_path)
+        temp_path = None
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+    return {"name": name, "size": size, "message": "Artefakt heruntergeladen"}
+
+
+class ArtifactAPIHandler(BaseHTTPRequestHandler):
+    server_version = "WSLCCacheHub"
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        origin = urllib.parse.urlsplit(self.headers.get("Origin", ""))
+        if origin.scheme not in ("http", "https") or origin.netloc != self.headers.get("Host"):
+            self.send_json(403, {"error": "Nur gleich-originige Aktionen sind erlaubt"})
+            return
+        try:
+            with open(API_TOKEN, "r", encoding="utf-8") as token_file:
+                expected_token = token_file.read().strip()
+        except OSError:
+            self.send_json(503, {"error": "Aktions-Token ist nicht eingerichtet"})
+            return
+        provided_token = self.headers.get("X-Artifact-Token", "")
+        if not expected_token or not hmac.compare_digest(
+                provided_token.encode("utf-8"), expected_token.encode("utf-8")):
+            self.send_json(403, {"error": "Ungültiger oder fehlender Aktions-Token"})
+            return
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            self.send_json(415, {"error": "Content-Type muss application/json sein"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 4096:
+                raise ValueError("Ungültige Anfragegröße")
+            payload = json.loads(self.rfile.read(length))
+            name = payload.get("name") if isinstance(payload, dict) else None
+            routes = {"/artifacts/delete": "delete", "/artifacts/download": "download"}
+            action = routes.get(urllib.parse.urlsplit(self.path).path)
+            if not action:
+                raise ValueError("Unbekannte Aktion")
+            result = artifact_action(action, name, load_json(CONFIG, {}))
+            self.send_json(200, result)
+        except FileNotFoundError as exc:
+            self.send_json(404, {"error": "Artefakt nicht gefunden: {}".format(exc)})
+        except FileExistsError as exc:
+            self.send_json(409, {"error": "Artefakt ist bereits vorhanden: {}".format(exc)})
+        except ArtifactTooLarge as exc:
+            self.send_json(413, {"error": str(exc)})
+        except urllib.error.URLError as exc:
+            self.send_json(502, {"error": "Download fehlgeschlagen: {}".format(exc.reason)})
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            print("Artefakt-Aktion fehlgeschlagen:", exc, file=sys.stderr, flush=True)
+            self.send_json(500, {"error": "Interner Fehler bei der Artefakt-Aktion"})
+
+    def log_message(self, fmt, *args):
+        print("hub-api:", fmt % args, flush=True)
 
 
 # ------------------------------------------------------------------ Main ----
@@ -418,14 +575,33 @@ def main():
     if "--loop" in sys.argv:
         idx = sys.argv.index("--loop")
         interval = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else 30
-    while True:
-        try:
-            collect_once()
-        except Exception as exc:  # Dienst darf nie wegen eines Einzelfehlers sterben
-            print("hub-stats Fehler:", exc, file=sys.stderr, flush=True)
-        if not interval:
-            break
-        time.sleep(interval)
+    if not interval:
+        collect_once()
+        return
+
+    cfg = load_json(CONFIG, {})
+    acfg = cfg.get("artifacts", {})
+    api_address = ipaddress.IPv4Address(acfg["api_host"])
+    if not api_address.is_private or api_address.is_loopback or api_address.is_unspecified:
+        raise ValueError("Die Artefakt-API muss an ein privates Docker-Bridge-Interface gebunden sein")
+    api_host = str(api_address)
+    api_port = int(acfg.get("api_port", 18081))
+    if not 1 <= api_port <= 65535:
+        raise ValueError("Ungültiger Artefakt-API-Port")
+    server = ThreadingHTTPServer((api_host, api_port), ArtifactAPIHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print("hub-api aktiv auf Port {}".format(api_port), flush=True)
+    try:
+        while True:
+            try:
+                collect_once()
+            except Exception as exc:  # Dienst darf nie wegen eines Einzelfehlers sterben
+                print("hub-stats Fehler:", exc, file=sys.stderr, flush=True)
+            time.sleep(interval)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":
