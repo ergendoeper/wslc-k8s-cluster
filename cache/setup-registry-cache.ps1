@@ -140,7 +140,8 @@ function Invoke-InDistro {
         [switch] $IgnoreExitCode
     )
 
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Script))
+    $normalizedScript = $Script.Replace("`r`n", "`n")
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($normalizedScript))
     & wsl.exe -d $DistroName -u root -- bash -c "echo '$b64' | base64 -d | bash"
     $code = $LASTEXITCODE
     if ($code -ne 0 -and -not $IgnoreExitCode) {
@@ -151,7 +152,8 @@ function Invoke-InDistro {
 
 function Invoke-InDistroCapture {
     param([Parameter(Mandatory = $true)] [string] $Command)
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))
+    $normalizedCommand = $Command.Replace("`r`n", "`n")
+    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($normalizedCommand))
     $out = & wsl.exe -d $DistroName -u root -- bash -c "echo '$b64' | base64 -d | bash" 2>$null
     return ($out | Out-String).Trim()
 }
